@@ -1,7 +1,24 @@
-import pandas as pd
-import streamlit as st
-import yfinance as yf
+"""
+app.py - the screens of the Portfolio Risk Explorer.
 
+WHAT THIS FILE DOES (in plain words)
+It builds the web page a client sees: the inputs on the left, the four steps
+in the middle, the charts and the explanations. It fetches live prices from
+Yahoo Finance, hands them to risk_engine.py for the math, then shows the
+results in plain English.
+
+HOW TO READ IT
+Lines starting with # are notes for people. Python skips them.
+"st." means "Streamlit", the tool that turns Python into a web page.
+"""
+
+# ---------- Tools we use ----------
+import altair as alt    # draws the charts (it comes with Streamlit)
+import pandas as pd     # tables of data
+import streamlit as st  # turns this Python file into a web page
+import yfinance as yf   # downloads stock prices from Yahoo Finance
+
+# Bring in the calculator functions from our other file.
 from risk_engine import (
     QUESTIONS,
     compute_metrics,
@@ -10,192 +27,413 @@ from risk_engine import (
     simulate_paths,
 )
 
+# ---------- Page setup ----------
+# Title in the browser tab, and use the full width of the screen.
 st.set_page_config(page_title="Portfolio Risk Explorer", layout="wide")
 
+# Colors used in the charts, kept in one place so they stay consistent.
+BLUE = "#257de0"        # main color for the portfolio
+BLUE_LIGHT = "#cce3fd"  # soft blue for the range of possible outcomes
+ORANGE = "#f47230"      # second color, used for "share of risk"
+GRAY = "#8a8a8a"        # neutral lines, like the starting amount
 
-@st.cache_data(ttl=3600, show_spinner="Fetching current market data...")
-def load_prices(tickers: tuple, years: int) -> pd.DataFrame:
-    """Adjusted closing prices from Yahoo Finance. Cached for one hour."""
-    raw = yf.download(list(tickers), period=f"{years}y", auto_adjust=True, progress=False)
-    prices = raw["Close"]
-    if isinstance(prices, pd.Series):
-        prices = prices.to_frame(tickers[0])
-    return prices.dropna()
+# Custom styling (CSS) for the cards and headings. This only changes the look.
+st.markdown(
+    """
+    <style>
+      .block-container {padding-top: 2rem; max-width: 1200px;}
+      .hero {background: linear-gradient(135deg, #0e3d7e 0%, #1b64be 100%);
+             color: #ffffff; padding: 28px 32px; border-radius: 16px; margin-bottom: 18px;}
+      .hero h1 {color: #ffffff; margin: 0 0 6px 0; font-size: 2.1rem;}
+      .hero p {color: #dbe8fb; margin: 0; font-size: 1.02rem;}
+      .card {background: #ffffff; border: 1px solid #e3e8f0; border-radius: 14px;
+             padding: 16px 18px; height: 100%; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);}
+      .card .label {color: #5b6474; font-size: 0.85rem; font-weight: 600; margin-bottom: 4px;}
+      .card .value {color: #191919; font-size: 1.75rem; font-weight: 700; line-height: 1.2;}
+      .card .means {color: #3d4552; font-size: 0.88rem; margin-top: 8px; line-height: 1.4;}
+      .card .term {color: #0e3d7e; font-size: 1.05rem; font-weight: 700;}
+      .callout {background: #f4f6fa; border-left: 4px solid #1b64be; border-radius: 8px;
+                padding: 14px 16px; margin: 10px 0 18px 0; color: #191919;}
+      .step-intro {color: #3d4552; font-size: 1.0rem; margin-bottom: 14px;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
+# ---------- Small helper functions ----------
 def pct(x: float) -> str:
+    """Show a fraction as a percent: 0.163 -> '16.3%'."""
     return f"{x * 100:,.1f}%"
 
 
 def usd(x: float) -> str:
+    """Show a number as dollars: 1410.2 -> '$1,410'."""
     return f"${x:,.0f}"
 
 
-st.title("Portfolio Risk Explorer")
-st.caption(
-    "Build a portfolio, see how much it has swung in the past, and understand "
-    "what could happen next. Educational use only, not investment advice."
+def card(label: str, value: str, means: str) -> str:
+    """Build one result card: a title, the number, and what it means."""
+    return (f'<div class="card"><div class="label">{label}</div>'
+            f'<div class="value">{value}</div><div class="means">{means}</div></div>')
+
+
+def show_cards(items: list) -> None:
+    """Put several cards side by side in one row."""
+    cols = st.columns(len(items))
+    for col, (label, value, means) in zip(cols, items):
+        col.markdown(card(label, value, means), unsafe_allow_html=True)
+
+
+@st.cache_data(ttl=3600, show_spinner="Getting today's market prices...")
+def load_prices(tickers: tuple, years: int) -> pd.DataFrame:
+    """Download daily closing prices from Yahoo Finance.
+
+    'auto_adjust' corrects prices for dividends and stock splits, so returns are fair.
+    '@st.cache_data(ttl=3600)' saves the result for one hour, so the page is fast
+    and we don't ask Yahoo for the same data again and again.
+    """
+    raw = yf.download(list(tickers), period=f"{years}y", auto_adjust=True, progress=False)
+    prices = raw["Close"]                       # keep only the closing price
+    if isinstance(prices, pd.Series):           # with one ticker, make it a table too
+        prices = prices.to_frame(tickers[0])
+    return prices.dropna()                      # drop days with missing prices
+
+
+# ---------- Header ----------
+st.markdown(
+    """
+    <div class="hero">
+      <h1>Portfolio Risk Explorer</h1>
+      <p>Know your risk style, build a portfolio, see how it really behaved, and explore what
+      could happen next. Built for SBDC clients. Educational use only, not investment advice.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
-# ---------- Inputs ----------
+# ---------- Sidebar: the client's inputs ----------
 with st.sidebar:
-    st.header("1. Your money")
+    st.header("Your money")
+    # How many dollars the client plans to invest.
     amount = st.number_input("Amount to invest ($)", min_value=1_000,
                              max_value=10_000_000, value=100_000, step=5_000)
-    lookback = st.selectbox("History to analyze", [1, 3, 5], index=1,
-                            format_func=lambda y: f"{y} year(s)")
+    # How many years of past prices to study.
+    lookback = st.selectbox("Years of history to study", [1, 3, 5, 10], index=2,
+                            format_func=lambda y: f"{y} year" + ("s" if y > 1 else ""),
+                            help="More years include more good and bad markets, which gives a fairer picture.")
 
-    st.header("2. Your holdings")
-    st.write("Enter a ticker and the percentage of your money in it. Percentages must total 100.")
+    st.header("Your holdings")
+    st.caption("Type a ticker symbol and the percent of your money in it. "
+               "The percents must add up to 100. Examples: SPY (a fund of 500 large US "
+               "companies), BND (a US bond fund), GLD (gold).")
+    # An editable table with a starting example. Clients can add or remove rows.
     default_holdings = pd.DataFrame({
         "Ticker": ["AAPL", "MSFT", "JPM", "GLD"],
         "Percent": [30.0, 25.0, 25.0, 20.0],
     })
     holdings = st.data_editor(default_holdings, num_rows="dynamic", hide_index=True,
-                              use_container_width=True)
+                              width="stretch")
 
-holdings = holdings.dropna()
-holdings["Ticker"] = holdings["Ticker"].astype(str).str.strip().str.upper()
+# ---------- Check the inputs before doing any math ----------
+holdings = holdings.dropna()                                           # skip empty rows
+holdings["Ticker"] = holdings["Ticker"].astype(str).str.strip().str.upper()  # "aapl " -> "AAPL"
 holdings = holdings[holdings["Ticker"] != ""]
 total_pct = holdings["Percent"].sum()
 
 if holdings.empty:
-    st.info("Add at least one holding in the sidebar to begin.")
-    st.stop()
+    st.info("Add at least one holding on the left to begin.")
+    st.stop()  # stop here until there is something to analyze
 
 if abs(total_pct - 100) > 0.01:
-    st.warning(f"Your percentages total {total_pct:.1f}%. They must total 100% before the analysis runs.")
+    st.warning(f"Your percents add up to {total_pct:.1f}%. Adjust them to total 100% to see your results.")
     st.stop()
 
+# Turn 30, 25, 25, 20 into 0.30, 0.25, 0.25, 0.20.
 weights = normalize_weights(dict(zip(holdings["Ticker"], holdings["Percent"])))
 tickers = tuple(weights.index)
 
+# ---------- Get live prices ----------
 try:
     prices = load_prices(tickers, lookback)
-except Exception as err:  # network or ticker errors
-    st.error(f"Could not load market data: {err}")
+except Exception as err:  # internet or Yahoo problem
+    st.error(f"Could not load market data right now. Please try again in a few minutes. ({err})")
     st.stop()
 
-missing = [t for t in tickers if t not in prices.columns]
+missing = [t for t in tickers if t not in prices.columns or prices[t].isna().all()]
 if missing:
-    st.error(f"No price data found for: {', '.join(missing)}. Check the spelling of these tickers.")
+    st.error(f"No prices found for: {', '.join(missing)}. Check the spelling of these tickers.")
     st.stop()
 
-metrics = compute_metrics(prices, weights, amount)
+# ---------- Do the math (see risk_engine.py) ----------
+m = compute_metrics(prices, weights, amount)
 last_date = prices.index[-1].date()
+st.caption(f"Live market data through {last_date:%B %d, %Y}, from Yahoo Finance. "
+           f"Updates about once an hour. Based on {m['years']:.1f} years of daily prices.")
 
-st.caption(f"Market data through {last_date}. Refreshes automatically about once an hour.")
+# The four steps, shown as tabs.
+step1, step2, step3, step4 = st.tabs([
+    "Step 1 · Your risk style",
+    "Step 2 · Your portfolio",
+    "Step 3 · What could happen",
+    "Step 4 · Learn the terms",
+])
 
-tab_portfolio, tab_profile, tab_projection, tab_learn = st.tabs(
-    ["My Portfolio", "Risk Profile", "What Could Happen", "Learn the Terms"]
-)
-
-# ---------- Tab 1: My Portfolio ----------
-with tab_portfolio:
-    st.subheader("Your allocation in dollars")
-    alloc = pd.DataFrame({
-        "Ticker": weights.index,
-        "Share of portfolio": [pct(w) for w in weights.values],
-        "Dollars invested": [usd(w * amount) for w in weights.values],
-        "Share of total risk": [pct(metrics["risk_contribution"][t]) for t in weights.index],
-    })
-    st.dataframe(alloc, hide_index=True, use_container_width=True)
-    st.caption("'Share of total risk' can differ from 'share of portfolio'. A holding that moves a lot "
-               "adds more risk per dollar.")
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Average yearly return", pct(metrics["cagr"]))
-    c2.metric("Typical yearly swing (volatility)", pct(metrics["ann_vol"]))
-    c3.metric("Worst drop from a peak", pct(metrics["max_drawdown"]))
-    c4.metric("Value today if you invested at start", usd(metrics["growth"].iloc[-1]))
-
-    st.subheader("Growth of your investment")
-    st.line_chart(metrics["growth"].rename("Portfolio value ($)"))
-
-    st.subheader("What a bad day could cost")
-    d1, d2 = st.columns(2)
-    d1.metric("On a bad day (1 in 20), you could lose about",
-              usd(metrics["var95_dollars"]), help="95% one-day Value at Risk, from past data")
-    d2.metric("Average loss on those worst days", usd(metrics["cvar95_dollars"]),
-              help="Expected Shortfall (CVaR), the average of the worst 5% of days")
-
-    st.subheader("How the holdings move together")
-    st.caption("Values near 1 mean two holdings tend to move together. Lower values mean more diversification.")
-    st.dataframe(metrics["correlation"].style.format("{:.2f}").background_gradient(cmap="Blues", vmin=-1, vmax=1),
-                 use_container_width=True)
-
-# ---------- Tab 2: Risk Profile ----------
-with tab_profile:
+# ==========================================================================
+# STEP 1: Risk style quiz
+# ==========================================================================
+with step1:
     st.subheader("How much risk fits you?")
-    st.write("Answer three quick questions. This is a teaching tool, not a formal risk assessment.")
+    st.markdown('<div class="step-intro">Before choosing investments, know how much ups and downs '
+                'you can live with. Answer three questions.</div>', unsafe_allow_html=True)
+
     answers = {}
     for key, q in QUESTIONS.items():
-        choice = st.radio(q["text"], list(q["options"].keys()), key=f"q_{key}")
+        # A multiple-choice question; we record the points for the chosen answer.
+        choice = st.radio(q["text"], list(q["options"].keys()), key=f"q_{key}", horizontal=True)
         answers[key] = q["options"][choice]
 
     label, score, (lo, hi) = risk_profile(answers)
-    st.success(f"Your risk profile: **{label}** (score {score} of 9)")
+    vol = m["ann_vol"]
 
-    vol = metrics["ann_vol"]
+    # Compare the portfolio's real yearly swing with the range for this risk style.
     if vol < lo:
-        fit = "Your portfolio is calmer than the typical range for your profile. You may have room to take a bit more growth risk."
+        verdict = ("Your portfolio is <b>calmer</b> than the usual range for your style. "
+                   "You may have room for a bit more growth.")
     elif vol > hi:
-        fit = "Your portfolio swings more than the typical range for your profile. Consider adding steadier holdings or reducing the most volatile ones."
+        verdict = ("Your portfolio <b>swings more</b> than the usual range for your style. "
+                   "Consider steadier holdings, such as a bond fund, or less in the most jumpy ones.")
     else:
-        fit = "Your portfolio's typical swing fits within the range for your profile."
-    st.write(f"Your portfolio's typical yearly swing is **{pct(vol)}**. A rough range for a **{label.lower()}** "
-             f"investor is about **{pct(lo)} to {pct(hi)}**.")
-    st.write(fit)
-    st.caption("These ranges are illustrative teaching guidelines, not investment advice. A licensed advisor "
-               "should review a client's full situation.")
+        verdict = "Your portfolio's swings <b>fit</b> the usual range for your style."
 
-# ---------- Tab 3: Projections ----------
-with tab_projection:
-    st.subheader("What could happen to your money")
-    st.write(
-        "This simulation resamples the portfolio's past daily returns thousands of times to show a *range* "
-        "of possible outcomes. It is more honest than a single predicted number, but it still assumes the "
-        "future looks somewhat like the past."
+    show_cards([
+        ("Your risk style", label, f"Score {score} out of 9."),
+        ("Usual yearly swing for this style", f"{pct(lo)} to {pct(hi)}",
+         "A rough teaching range, not a rule."),
+        ("Your portfolio's yearly swing", pct(vol), verdict),
+    ])
+    st.caption("These ranges are teaching guidelines for this tool, not investment advice. "
+               "A licensed advisor should review a client's full situation.")
+
+# ==========================================================================
+# STEP 2: What the portfolio did in the past
+# ==========================================================================
+with step2:
+    st.subheader("How your portfolio really behaved")
+    st.markdown(f'<div class="step-intro">This is what your exact mix would have done over the last '
+                f'{m["years"]:.1f} years, using real prices.</div>', unsafe_allow_html=True)
+
+    show_cards([
+        ("Average yearly return", pct(m["cagr"]),
+         f"If you had invested {usd(amount)}, it grew about {pct(m['cagr'])} a year on average."),
+        ("Value today", usd(m["growth"].iloc[-1]),
+         f"Your {usd(amount)} would be worth this now, a total change of {pct(m['total_return'])}."),
+        ("Typical yearly swing", pct(m["ann_vol"]),
+         f"In a normal year, your balance could land about {usd(m['ann_vol'] * amount)} above or below its average."),
+        ("Worst drop from a high", pct(m["max_drawdown"]),
+         f"At its worst, ending {m['max_drawdown_date']:%b %d, %Y}, the value fell this far from its peak, "
+         f"about {usd(-m['max_drawdown'] * amount)} on paper."),
+    ])
+
+    # --- Chart: growth of the investment over time ---
+    st.markdown("#### Growth of your investment")
+    growth_df = m["growth"].rename("Value").reset_index()
+    growth_df.columns = ["Date", "Value"]
+    growth_chart = (
+        alt.Chart(growth_df)
+        .mark_area(line={"color": BLUE, "strokeWidth": 2}, color=BLUE, opacity=0.12)
+        .encode(
+            x=alt.X("Date:T", title=None),
+            y=alt.Y("Value:Q", title="Portfolio value ($)", axis=alt.Axis(format="$,.0f")),
+            tooltip=[alt.Tooltip("Date:T", format="%b %d, %Y"),
+                     alt.Tooltip("Value:Q", format="$,.0f")],
+        )
+        .properties(height=280)
     )
-    horizon = st.select_slider("Time horizon", options=[1, 5, 10, 20], value=5,
-                               format_func=lambda y: f"{y} year(s)")
-    bands = simulate_paths(metrics["daily_returns"], amount, horizon)
-    st.line_chart(bands)
+    st.altair_chart(growth_chart, width="stretch")
 
+    # --- Chart: drawdown (how far below the last high) ---
+    st.markdown("#### How far below its last high, day by day")
+    st.caption("Zero means the portfolio was at a new high. Dips show losing stretches and how long "
+               "they took to recover.")
+    dd_df = m["drawdown"].rename("Drawdown").reset_index()
+    dd_df.columns = ["Date", "Drawdown"]
+    dd_chart = (
+        alt.Chart(dd_df)
+        .mark_area(line={"color": BLUE, "strokeWidth": 2}, color=BLUE, opacity=0.12)
+        .encode(
+            x=alt.X("Date:T", title=None),
+            y=alt.Y("Drawdown:Q", title="Below last high", axis=alt.Axis(format="%")),
+            tooltip=[alt.Tooltip("Date:T", format="%b %d, %Y"),
+                     alt.Tooltip("Drawdown:Q", format=".1%")],
+        )
+        .properties(height=200)
+    )
+    st.altair_chart(dd_chart, width="stretch")
+
+    # --- Bad days ---
+    st.markdown("#### What a bad day could cost")
+    show_cards([
+        ("Bad day (about 1 in 20)", usd(m["var95_dollars"]),
+         f"On 19 out of 20 days, your loss was smaller than this ({pct(m['var95_pct'])} of your money). "
+         "Experts call this Value at Risk."),
+        ("Average loss on those worst days", usd(m["cvar95_dollars"]),
+         f"When one of those bad days happened, the average loss was this much ({pct(m['cvar95_pct'])}). "
+         "Experts call this Expected Shortfall."),
+    ])
+
+    # --- Chart: share of money vs share of risk ---
+    st.markdown("#### Where your money is vs. where your risk comes from")
+    st.caption("A holding can take a bigger share of the risk than of the money if its price jumps a lot.")
+    split = pd.DataFrame({
+        "Ticker": list(weights.index) * 2,
+        "Measure": ["Share of money"] * len(weights) + ["Share of risk"] * len(weights),
+        "Share": list(weights.values) + list(m["risk_contribution"].values),
+    })
+    split_chart = (
+        alt.Chart(split)
+        .mark_bar(cornerRadiusEnd=4, height=14)
+        .encode(
+            y=alt.Y("Ticker:N", title=None, sort=list(weights.index)),
+            yOffset=alt.YOffset("Measure:N"),
+            x=alt.X("Share:Q", title=None, axis=alt.Axis(format="%")),
+            color=alt.Color("Measure:N", scale=alt.Scale(range=[BLUE, ORANGE]),
+                            legend=alt.Legend(orient="top", title=None)),
+            tooltip=["Ticker", "Measure", alt.Tooltip("Share:Q", format=".1%")],
+        )
+        .properties(height=max(160, 60 * len(weights)))
+    )
+    st.altair_chart(split_chart, width="stretch")
+    top = m["risk_contribution"].idxmax()
+    st.markdown(f'<div class="callout"><b>{top}</b> holds {pct(weights[top])} of your money but causes '
+                f'{pct(m["risk_contribution"][top])} of your portfolio\'s ups and downs.</div>',
+                unsafe_allow_html=True)
+
+    # --- Chart: correlation heatmap ---
+    if len(weights) > 1:
+        st.markdown("#### Do your holdings move together?")
+        st.caption("1.00 means two holdings move in lockstep. Near 0 means they move independently, "
+                   "which cushions losses. Below 0 means they tend to move in opposite directions.")
+        # Reshape the grid into one row per pair, which is what the chart needs.
+        corr = m["correlation"].copy()
+        corr.index.name = "Ticker"
+        corr.columns.name = None
+        corr = corr.reset_index().melt(id_vars="Ticker", var_name="With", value_name="Corr")
+        base = alt.Chart(corr).encode(
+            x=alt.X("With:N", title=None, sort=list(weights.index)),
+            y=alt.Y("Ticker:N", title=None, sort=list(weights.index)),
+        )
+        heat = base.mark_rect(stroke="#ffffff", strokeWidth=2).encode(
+            color=alt.Color("Corr:Q", scale=alt.Scale(domain=[-1, 0, 1],
+                                                      range=["#ec4647", "#efefef", "#1b64be"]),
+                            legend=None),
+            tooltip=["Ticker", "With", alt.Tooltip("Corr:Q", format=".2f")],
+        )
+        labels = base.mark_text(fontSize=13).encode(
+            text=alt.Text("Corr:Q", format=".2f"),
+            color=alt.condition("datum.Corr > 0.6", alt.value("#ffffff"), alt.value("#191919")),
+        )
+        st.altair_chart((heat + labels).properties(height=60 * len(weights) + 20),
+                        width="stretch")
+
+    with st.expander("How are these numbers calculated?"):
+        st.markdown(
+            "- **Daily return:** today's price divided by yesterday's, minus 1, for each holding.\n"
+            "- **Portfolio return:** each holding's return times its share of your money, added up.\n"
+            "- **Average yearly return:** the steady yearly rate that turns your starting amount into the ending value.\n"
+            "- **Yearly swing (volatility):** how spread out the daily returns are, scaled to a year.\n"
+            "- **Worst drop:** the largest fall from a previous high.\n"
+            "- **Bad day:** the daily loss that only 1 day in 20 was worse than.\n\n"
+            "The full code, with a note on every step, is on GitHub."
+        )
+
+# ==========================================================================
+# STEP 3: Possible futures
+# ==========================================================================
+with step3:
+    st.subheader("What could happen next")
+    st.markdown('<div class="step-intro">Nobody can predict markets. Instead, we build 2,000 possible '
+                'futures using your portfolio\'s real ups and downs, and show the range.</div>',
+                unsafe_allow_html=True)
+
+    c1, c2 = st.columns(2)
+    # How many years ahead to look.
+    horizon = c1.select_slider("How many years ahead?", options=[1, 3, 5, 10, 20], value=5)
+    # The average yearly return to assume. We start cautious on purpose.
+    exp_ret = c2.slider("Expected average yearly return (%)", min_value=0.0, max_value=12.0,
+                        value=6.0, step=0.5,
+                        help="We start at a cautious 6%. Past returns, especially from a few strong "
+                             "years, should not be assumed to repeat.") / 100
+
+    sim = simulate_paths(m["daily_returns"], amount, horizon, exp_ret)
+    bands = sim["bands"]
     final = bands.iloc[-1]
-    st.write(
-        f"After {horizon} year(s), in 90 out of 100 simulated futures your {usd(amount)} would end between "
-        f"**{usd(final.iloc[0])}** and **{usd(final.iloc[2])}**, with a middle outcome near **{usd(final.iloc[1])}**."
-    )
-    st.caption("Simulated outcomes are not guarantees. They exclude fees, taxes, and inflation, and they can "
-               "be wrong if markets change in ways the past did not show.")
 
-# ---------- Tab 4: Learn ----------
-with tab_learn:
-    st.subheader("Plain-English guide to the numbers")
+    show_cards([
+        ("Bad case (1 in 20 futures did worse)", usd(final["low"]),
+         f"A tough but realistic outcome after {horizon} years."),
+        ("Middle case", usd(final["mid"]), "Half of the futures ended above this, half below."),
+        ("Good case (1 in 20 did better)", usd(final["high"]), "A strong but realistic outcome."),
+        ("Chance of ending below what you put in", pct(sim["prob_loss"]),
+         f"Chance of losing 20% or more: {pct(sim['prob_big_loss'])}."),
+    ])
+
+    # --- Chart: shaded range of outcomes with the middle line ---
+    band_df = bands.rename_axis("Years").reset_index()
+    band_df["Start"] = amount
+    area = alt.Chart(band_df).mark_area(color=BLUE_LIGHT, opacity=0.8).encode(
+        x=alt.X("Years:Q", title="Years from today"),
+        y=alt.Y("low:Q", title="Portfolio value ($)", axis=alt.Axis(format="$,.0f")),
+        y2="high:Q",
+        tooltip=[alt.Tooltip("Years:Q", format=".1f"),
+                 alt.Tooltip("low:Q", title="Bad case", format="$,.0f"),
+                 alt.Tooltip("mid:Q", title="Middle case", format="$,.0f"),
+                 alt.Tooltip("high:Q", title="Good case", format="$,.0f")],
+    )
+    mid = alt.Chart(band_df).mark_line(color=BLUE, strokeWidth=2).encode(x="Years:Q", y="mid:Q")
+    start = alt.Chart(band_df).mark_line(color=GRAY, strokeDash=[4, 4], strokeWidth=1.5).encode(
+        x="Years:Q", y="Start:Q")
+    st.altair_chart((area + mid + start).properties(height=320), width="stretch")
+    st.caption("Shaded area: the range from the bad case to the good case. Blue line: the middle case. "
+               "Dashed line: the amount you started with.")
+
     st.markdown(
-        f"""
-**Average yearly return.** What your money grew by each year on average over the period you chose.
-Your portfolio grew **{pct(metrics['total_return'])}** in total.
-
-**Typical yearly swing (volatility).** How much the value tends to move up or down in a year. A swing of
-{pct(metrics['ann_vol'])} means that in a typical year, your balance could land about that far above or below
-its average.
-
-**Worst drop from a peak (maximum drawdown).** The largest fall from a previous high. This one was
-{pct(metrics['max_drawdown'])}, ending on {metrics['max_drawdown_date'].date()}. It tells you what a bad stretch
-felt like, not what the next one will be.
-
-**Value at Risk (VaR).** On about 1 in 20 days, the loss is expected to be smaller than this amount. The
-95% one-day figure here is {usd(metrics['var95_dollars'])}.
-
-**Expected Shortfall (CVaR).** On the worst 1 in 20 days, the average loss. Here it is
-{usd(metrics['cvar95_dollars'])}. It is always at least as large as VaR.
-
-**Correlation.** How closely two holdings move together. Holdings with low correlation can cushion each other
-when markets fall.
-
-**Share of total risk.** A holding's share of the portfolio's overall swing. A small position in a very
-volatile asset can drive much of the risk.
-"""
+        f'<div class="callout">In plain words: after {horizon} years, most futures put your {usd(amount)} '
+        f'between <b>{usd(final["low"])}</b> and <b>{usd(final["high"])}</b>. There is about a '
+        f'<b>{pct(sim["prob_loss"])}</b> chance it ends below what you invested.</div>',
+        unsafe_allow_html=True,
     )
+    st.caption("These are simulations, not guarantees. They leave out fees, taxes and inflation, and "
+               "they can be wrong if markets behave differently than in the past.")
+
+# ==========================================================================
+# STEP 4: Glossary, filled in with the client's own numbers
+# ==========================================================================
+with step4:
+    st.subheader("Plain-English guide to the numbers")
+    terms = [
+        ("Return", f"How much your money grew or shrank. Yours averaged {pct(m['cagr'])} a year."),
+        ("Volatility (yearly swing)",
+         f"How much your balance tends to move up and down in a year. Yours is {pct(m['ann_vol'])}."),
+        ("Maximum drawdown (worst drop)",
+         f"The biggest fall from a high point. Yours was {pct(m['max_drawdown'])}. It shows how a bad stretch "
+         "felt, not what the next one will be."),
+        ("Value at Risk (bad day)",
+         f"On 19 of 20 days, losses were smaller than this. Yours: {usd(m['var95_dollars'])}."),
+        ("Expected Shortfall (average bad day)",
+         f"The average loss on the worst 1 in 20 days. Yours: {usd(m['cvar95_dollars'])}."),
+        ("Correlation",
+         "How closely two holdings move together, from -1 (opposite) to +1 (same). Lower numbers spread risk."),
+        ("Diversification",
+         "Owning things that don't all fall at the same time, so one loss doesn't sink everything."),
+        ("Risk contribution",
+         "How much of your portfolio's ups and downs come from each holding."),
+        ("Simulation",
+         "Building many possible futures from past ups and downs, to see a range instead of one guess."),
+    ]
+    for i in range(0, len(terms), 3):  # three cards per row
+        cols = st.columns(3)
+        for col, (term, meaning) in zip(cols, terms[i:i + 3]):
+            col.markdown(f'<div class="card"><div class="term">{term}</div>'
+                         f'<div class="means">{meaning}</div></div>', unsafe_allow_html=True)
+        st.write("")

@@ -1,5 +1,5 @@
-streamlit>=1.37
+streamlit>=1.50
 yfinance>=0.2.40
 pandas>=2.0
 numpy>=1.26
-matplotlib>=3.8
+altair>=5.0
