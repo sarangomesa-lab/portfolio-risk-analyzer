@@ -97,7 +97,9 @@ def load_prices(tickers: tuple, years: int) -> pd.DataFrame:
     prices = raw["Close"]                       # keep only the closing price
     if isinstance(prices, pd.Series):           # with one ticker, make it a table too
         prices = prices.to_frame(tickers[0])
-    return prices.dropna()                      # drop days with missing prices
+    # Drop a ticker with no prices at all (a misspelled symbol), and days when every price is missing.
+    # Days where only some holdings are missing are handled later in risk_engine.py.
+    return prices.dropna(axis=1, how="all").dropna(how="all")
 
 
 # ---------- Header ----------
@@ -113,45 +115,72 @@ st.markdown(
 )
 
 # ---------- Sidebar: the client's inputs ----------
+PLAN = "Plan a portfolio (percent)"
+OWN = "Check what I own (shares)"
+
 with st.sidebar:
+    # The client picks how to describe their holdings.
+    mode = st.radio("How do you want to start?", [PLAN, OWN],
+                    help="Plan: decide how to split a sum of money. "
+                         "Own: enter the shares you already hold to see where you stand today.")
+
     st.header("Your money")
-    # How many dollars the client plans to invest.
-    amount = st.number_input("Amount to invest ($)", min_value=1_000,
-                             max_value=10_000_000, value=100_000, step=5_000)
+    if mode == PLAN:
+        # How many dollars the client plans to invest.
+        amount = st.number_input("Amount to invest ($)", min_value=1_000,
+                                 max_value=10_000_000, value=100_000, step=5_000)
+    else:
+        # In "shares" mode the dollar amount comes from today's prices, so no box is needed.
+        st.caption("Your total is worked out from today's prices.")
+
     # How many years of past prices to study.
     lookback = st.selectbox("Years of history to study", [1, 3, 5, 10], index=2,
                             format_func=lambda y: f"{y} year" + ("s" if y > 1 else ""),
                             help="More years include more good and bad markets, which gives a fairer picture.")
 
     st.header("Your holdings")
-    st.caption("Type a ticker symbol and the percent of your money in it. "
-               "The percents must add up to 100. Examples: SPY (a fund of 500 large US "
-               "companies), BND (a US bond fund), GLD (gold).")
-    # An editable table with a starting example. Clients can add or remove rows.
-    default_holdings = pd.DataFrame({
-        "Ticker": ["AAPL", "MSFT", "JPM", "GLD"],
-        "Percent": [30.0, 25.0, 25.0, 20.0],
-    })
+    if mode == PLAN:
+        st.caption("Type a ticker symbol and the percent of your money in it. "
+                   "The percents must add up to 100. Examples: SPY (a fund of 500 large US "
+                   "companies), BND (a US bond fund), GLD (gold).")
+        # An editable table with a starting example. Clients can add or remove rows.
+        default_holdings = pd.DataFrame({
+            "Ticker": ["AAPL", "MSFT", "JPM", "GLD"],
+            "Percent": [30.0, 25.0, 25.0, 20.0],
+        })
+        amount_col = "Percent"
+    else:
+        st.caption("Type each ticker and how many shares you own. Partial shares are fine, "
+                   "for example 1.5 or 0.2.")
+        default_holdings = pd.DataFrame({
+            "Ticker": ["VOO", "AAPL"],
+            "Shares": [1.5, 0.2],
+        })
+        amount_col = "Shares"
+    # key=mode keeps a separate table for each mode, so switching doesn't mix them up.
     holdings = st.data_editor(default_holdings, num_rows="dynamic", hide_index=True,
-                              width="stretch")
+                              width="stretch", key=f"table_{mode}",
+                              column_config={amount_col: st.column_config.NumberColumn(min_value=0.0,
+                                                                                       format="%.4g")})
 
 # ---------- Check the inputs before doing any math ----------
 holdings = holdings.dropna()                                           # skip empty rows
 holdings["Ticker"] = holdings["Ticker"].astype(str).str.strip().str.upper()  # "aapl " -> "AAPL"
-holdings = holdings[holdings["Ticker"] != ""]
-total_pct = holdings["Percent"].sum()
+holdings = holdings[(holdings["Ticker"] != "") & (holdings[amount_col] > 0)]
+# If the same ticker is typed twice, add the rows together.
+holdings = holdings.groupby("Ticker", as_index=False, sort=False)[amount_col].sum()
 
 if holdings.empty:
     st.info("Add at least one holding on the left to begin.")
     st.stop()  # stop here until there is something to analyze
 
-if abs(total_pct - 100) > 0.01:
-    st.warning(f"Your percents add up to {total_pct:.1f}%. Adjust them to total 100% to see your results.")
-    st.stop()
+if mode == PLAN:
+    total_pct = holdings["Percent"].sum()
+    if abs(total_pct - 100) > 0.01:
+        st.warning(f"Your percents add up to {total_pct:.1f}%. Adjust them to total 100% to see your results.")
+        st.stop()
 
-# Turn 30, 25, 25, 20 into 0.30, 0.25, 0.25, 0.20.
-weights = normalize_weights(dict(zip(holdings["Ticker"], holdings["Percent"])))
-tickers = tuple(weights.index)
+tickers = tuple(holdings["Ticker"])
 
 # ---------- Get live prices ----------
 try:
@@ -160,10 +189,50 @@ except Exception as err:  # internet or Yahoo problem
     st.error(f"Could not load market data right now. Please try again in a few minutes. ({err})")
     st.stop()
 
-missing = [t for t in tickers if t not in prices.columns or prices[t].isna().all()]
+missing = [t for t in tickers if t not in prices.columns]
 if missing:
     st.error(f"No prices found for: {', '.join(missing)}. Check the spelling of these tickers.")
     st.stop()
+
+# ---------- Turn the inputs into weights (each holding's share of the money) ----------
+if mode == PLAN:
+    # Turn 30, 25, 25, 20 into 0.30, 0.25, 0.25, 0.20.
+    weights = normalize_weights(dict(zip(holdings["Ticker"], holdings["Percent"])))
+else:
+    # Latest price for each ticker: the last day that has a price.
+    latest = pd.Series({t: prices[t].dropna().iloc[-1] for t in tickers})
+    shares = pd.Series(dict(zip(holdings["Ticker"], holdings["Shares"])))
+    # Value of each holding today = shares x today's price.
+    values = shares * latest
+    amount = float(values.sum())  # the client's total portfolio value today
+    # Each holding's share of the total, used for the rest of the analysis.
+    weights = normalize_weights(values.to_dict())
+
+    st.subheader("Where you stand today")
+    show_cards([
+        ("Total value today", usd(amount), f"Based on the latest prices for your {len(tickers)} holdings."),
+        ("Largest holding", f"{weights.idxmax()} · {pct(weights.max())}",
+         "This one holding drives much of your results, good or bad."
+         if weights.max() > 0.35 else "No single holding dominates your portfolio."),
+        ("Number of holdings", f"{len(tickers)}",
+         "Funds like VOO already hold hundreds of companies, so one fund can be well spread out."),
+    ])
+    st.write("")
+    current = pd.DataFrame({
+        "Ticker": tickers,
+        "Shares": shares.values,
+        "Latest price": latest.values,
+        "Value today": values.values,
+        "Share of portfolio": weights.reindex(tickers).values * 100,
+    })
+    st.dataframe(current, hide_index=True, width="stretch", column_config={
+        "Shares": st.column_config.NumberColumn(format="%.4g"),
+        "Latest price": st.column_config.NumberColumn(format="$%.2f"),
+        "Value today": st.column_config.NumberColumn(format="$%.2f"),
+        "Share of portfolio": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
+    })
+    st.caption("The steps below test your current mix: they show how these same percentages "
+               "would have behaved over the past years, and what could happen next.")
 
 # ---------- Do the math (see risk_engine.py) ----------
 m = compute_metrics(prices, weights, amount)
