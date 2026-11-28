@@ -13,9 +13,12 @@ Lines starting with # are notes for people. Python skips them.
 """
 
 # ---------- Tools we use ----------
+import html             # makes typed text safe to put in the summary page
+
 import altair as alt    # draws the charts (it comes with Streamlit)
 import pandas as pd     # tables of data
 import streamlit as st  # turns this Python file into a web page
+import streamlit.components.v1 as components  # shows the summary preview
 import yfinance as yf   # downloads stock prices from Yahoo Finance
 
 # Bring in the calculator functions from our other file.
@@ -29,6 +32,7 @@ from risk_engine import (
     compute_metrics,
     mix_by_type,
     normalize_weights,
+    readiness_check,
     risk_profile,
     simulate_paths,
 )
@@ -262,13 +266,96 @@ st.caption(f"Live market data through {last_date:%B %d, %Y}, from Yahoo Finance.
            f"Updates about once an hour. Based on {m['years']:.1f} years of daily prices.")
 
 # The four steps, shown as tabs.
-step1, step2, step3, step4, step5 = st.tabs([
+step0, step1, step2, step3, step5, summary_tab, step4 = st.tabs([
+    "Step 0 · Ready to invest?",
     "Step 1 · Your risk style",
     "Step 2 · Your portfolio",
     "Step 3 · What could happen",
-    "Step 4 · Learn the terms",
-    "Step 5 · Ideas to consider",
+    "Step 4 · Ideas to consider",
+    "Step 5 · Your summary",
+    "Glossary",
 ])
+
+# ==========================================================================
+# STEP 0: Am I ready to invest?
+# ==========================================================================
+with step0:
+    st.subheader("Are you ready to invest?")
+    st.markdown('<div class="step-intro">Before picking investments, make sure your foundation is solid. '
+                'For a business owner, that means cash for life, cash for the business, and no expensive debt. '
+                'Answer four quick questions.</div>', unsafe_allow_html=True)
+
+    r1, r2 = st.columns(2)
+    # Months of personal living costs the client has saved in cash.
+    emergency = r1.number_input("How many months of personal living costs do you have saved?",
+                                min_value=0.0, max_value=60.0, value=3.0, step=0.5)
+    # Months the business could pay its bills with the cash it has.
+    biz_cash = r2.number_input("How many months could your business pay its bills with cash on hand?",
+                               min_value=0.0, max_value=60.0, value=3.0, step=0.5)
+    r3, r4 = st.columns(2)
+    # High-interest debt, such as credit cards.
+    debt = r3.radio("Do you carry high-interest debt, such as credit card balances?", ["No", "Yes"],
+                    horizontal=True) == "Yes"
+    # Money needed in the next two years.
+    soon = r4.radio("Will you need this money within 2 years (for the business or anything else)?",
+                    ["No", "Yes"], horizontal=True) == "Yes"
+
+    ready_items = readiness_check(emergency, biz_cash, debt, soon)
+    n_todo = sum(i["status"] == "consider" for i in ready_items)
+    if n_todo == 0:
+        ready_verdict = "Your foundation looks solid. You are in a good position to start investing."
+    elif n_todo == 1:
+        ready_verdict = "Almost there. Take care of the item marked 'Worth a look' first, or alongside investing."
+    else:
+        ready_verdict = (f"{n_todo} items need attention first. It is usually wise to fix these before "
+                         "investing, so a surprise doesn't force you to sell at a bad time.")
+    st.markdown(f'<div class="callout"><b>{ready_verdict}</b></div>', unsafe_allow_html=True)
+
+    chip_text = {"consider": "Worth a look", "good": "Looks good", "info": "Good to know"}
+    for i in range(0, len(ready_items), 2):  # two cards per row
+        cols = st.columns(2)
+        for col, item in zip(cols, ready_items[i:i + 2]):
+            col.markdown(
+                f'<div class="card"><span class="chip {item["status"]}">{chip_text[item["status"]]}</span>'
+                f'<div class="term">{item["title"]}</div><div class="means">{item["text"]}</div></div>',
+                unsafe_allow_html=True)
+        st.write("")
+
+    # --- The business as an investment ---
+    st.markdown("#### Your business is your biggest investment")
+    st.markdown("For most owners, the business is worth more than everything else they own, and it is "
+                "invested in one company, in one place. Investing outside the business spreads that risk.")
+    b1, b2 = st.columns(2)
+    biz_value = b1.number_input("Rough value of your business ($, optional)", min_value=0,
+                                max_value=100_000_000, value=0, step=10_000,
+                                help="A rough guess is fine. Leave at 0 to skip.")
+    other_savings = b2.number_input("Other savings and investments, not counting this portfolio ($)",
+                                    min_value=0, max_value=100_000_000, value=0, step=5_000)
+    if biz_value:
+        total_wealth = biz_value + other_savings + amount
+        biz_share = biz_value / total_wealth
+        show_cards([
+            ("Business share of everything you own", pct(biz_share),
+             f"Out of about {usd(total_wealth)} in total (business, other savings and this portfolio)."),
+            ("This portfolio's share", pct(amount / total_wealth),
+             "Money that does not depend on how your business does."),
+        ])
+        st.write("")
+        if biz_share > 0.5:
+            st.markdown('<div class="callout">More than half of what you own depends on one business. That is '
+                        'normal for owners, and it is one more reason to keep this portfolio well spread out '
+                        'rather than in a few stocks, especially stocks in your own industry.</div>',
+                        unsafe_allow_html=True)
+
+    # --- Retirement accounts for the self-employed ---
+    with st.expander("Retirement accounts for business owners"):
+        st.markdown(
+            "Business owners can open their own retirement accounts, such as a **SEP IRA** or a "
+            "**Solo 401(k)**, and these can lower the taxes you pay now. Rules and limits change every year, so "
+            "check the [IRS retirement plans page for the self-employed]"
+            "(https://www.irs.gov/retirement-plans/retirement-plans-for-self-employed-people) or ask a tax "
+            "professional which one fits your business."
+        )
 
 # ==========================================================================
 # STEP 1: Risk style quiz
@@ -439,66 +526,123 @@ with step2:
         )
 
 # ==========================================================================
-# STEP 3: Possible futures
+# STEP 3: Possible futures, with monthly deposits, fees and inflation
 # ==========================================================================
 with step3:
     st.subheader("What could happen next")
     st.markdown('<div class="step-intro">Nobody can predict markets. Instead, we build 2,000 possible '
-                'futures using your portfolio\'s real ups and downs, and show the range.</div>',
-                unsafe_allow_html=True)
+                'futures using your portfolio\'s real ups and downs, and show the range. Set your plan below.'
+                '</div>', unsafe_allow_html=True)
 
-    c1, c2 = st.columns(2)
+    # --- The client's plan ---
+    c1, c2, c3 = st.columns(3)
     # How many years ahead to look.
-    horizon = c1.select_slider("How many years ahead?", options=[1, 3, 5, 10, 20], value=5)
-    # The average yearly return to assume. We start cautious on purpose.
-    exp_ret = c2.slider("Expected average yearly return (%)", min_value=0.0, max_value=12.0,
-                        value=6.0, step=0.5,
-                        help="We start at a cautious 6%. Past returns, especially from a few strong "
-                             "years, should not be assumed to repeat.") / 100
+    horizon = c1.select_slider("How many years ahead?", options=[1, 3, 5, 10, 15, 20, 30], value=10)
+    # How much the client adds every month (0 = just the starting amount).
+    monthly = c2.number_input("Monthly deposit ($)", min_value=0, max_value=100_000, value=0, step=50,
+                              help="Many people invest a set amount every month. Leave at 0 to see only the "
+                                   "starting amount grow.")
+    # An optional goal, in today's dollars.
+    goal = c3.number_input("Goal in today's dollars ($, optional)", min_value=0, max_value=50_000_000,
+                           value=0, step=10_000,
+                           help="For example, what you want for retirement or to buy a building. "
+                                "Leave at 0 to skip.")
 
-    sim = simulate_paths(m["daily_returns"], amount, horizon, exp_ret)
-    bands = sim["bands"]
+    with st.expander("Assumptions (you can change these)", expanded=False):
+        a1, a2, a3 = st.columns(3)
+        # The average yearly return to assume. We start cautious on purpose.
+        exp_ret = a1.slider("Expected average yearly return (%)", 0.0, 12.0, 6.0, 0.5,
+                            help="We start at a cautious 6%. Past returns, especially from a few strong "
+                                 "years, should not be assumed to repeat.") / 100
+        # Yearly fund fees (the "expense ratio") plus any advisor fee.
+        fee = a2.slider("Yearly fees (%)", 0.0, 2.5, 0.2, 0.05,
+                        help="Fund fees (the 'expense ratio') plus any advisor fee, as a percent of your "
+                             "balance each year. Broad index funds often charge well under 0.2%.") / 100
+        # How fast prices rise. Used to show results in today's dollars.
+        infl = a3.slider("Inflation (%)", 0.0, 6.0, 3.0, 0.5,
+                         help="How fast everyday prices rise. We use it to show what future money "
+                              "would buy today.") / 100
+    real = st.toggle("Show results in today's dollars (after inflation)", value=True,
+                     help="$100,000 in 20 years will buy less than $100,000 today. Today's dollars "
+                          "make future amounts easier to compare.")
+
+    sim = simulate_paths(m["daily_returns"], amount, horizon, exp_ret, monthly=monthly,
+                         annual_fee=fee, inflation=infl, goal=goal or None)
+    bands = sim["bands_real"] if real else sim["bands"]
     final = bands.iloc[-1]
+    dollars = "today's dollars" if real else "future dollars"
 
-    show_cards([
-        ("Bad case (1 in 20 futures did worse)", usd(final["low"]),
-         f"A tough but realistic outcome after {horizon} years."),
+    cards = [
+        ("Bad case (1 in 20 futures did worse)", usd(final["low"]), f"In {dollars}, after {horizon} years."),
         ("Middle case", usd(final["mid"]), "Half of the futures ended above this, half below."),
         ("Good case (1 in 20 did better)", usd(final["high"]), "A strong but realistic outcome."),
         ("Chance of ending below what you put in", pct(sim["prob_loss"]),
-         f"Chance of losing 20% or more: {pct(sim['prob_big_loss'])}."),
-    ])
+         f"You put in {usd(sim['invested'])} in total. Chance of ending 20% or more below that: "
+         f"{pct(sim['prob_big_loss'])}."),
+    ]
+    if goal:
+        cards.append(("Chance of reaching your goal", pct(sim["prob_goal"]),
+                      f"Share of futures that reach {usd(goal)} in today's dollars."))
+    show_cards(cards)
 
-    # --- Chart: shaded range of outcomes with the middle line ---
+    # --- Chart: shaded range of outcomes, middle line, and money put in ---
     band_df = bands.rename_axis("Years").reset_index()
-    band_df["Start"] = amount
+    band_df["Put in"] = sim["invested_path"].values
     area = alt.Chart(band_df).mark_area(color=BLUE_LIGHT, opacity=0.8).encode(
         x=alt.X("Years:Q", title="Years from today"),
-        y=alt.Y("low:Q", title="Portfolio value ($)", axis=alt.Axis(format="$,.0f")),
+        y=alt.Y("low:Q", title=f"Portfolio value ({dollars})", axis=alt.Axis(format="$,.0f")),
         y2="high:Q",
         tooltip=[alt.Tooltip("Years:Q", format=".1f"),
                  alt.Tooltip("low:Q", title="Bad case", format="$,.0f"),
                  alt.Tooltip("mid:Q", title="Middle case", format="$,.0f"),
-                 alt.Tooltip("high:Q", title="Good case", format="$,.0f")],
+                 alt.Tooltip("high:Q", title="Good case", format="$,.0f"),
+                 alt.Tooltip("Put in:Q", title="Money put in", format="$,.0f")],
     )
     mid = alt.Chart(band_df).mark_line(color=BLUE, strokeWidth=2).encode(x="Years:Q", y="mid:Q")
-    start = alt.Chart(band_df).mark_line(color=GRAY, strokeDash=[4, 4], strokeWidth=1.5).encode(
-        x="Years:Q", y="Start:Q")
-    st.altair_chart((area + mid + start).properties(height=320), width="stretch")
-    st.caption("Shaded area: the range from the bad case to the good case. Blue line: the middle case. "
-               "Dashed line: the amount you started with.")
+    put_in = alt.Chart(band_df).mark_line(color=GRAY, strokeDash=[4, 4], strokeWidth=1.5).encode(
+        x="Years:Q", y="Put in:Q")
+    st.altair_chart((area + mid + put_in).properties(height=320), width="stretch")
+    st.caption("Shaded area: from the bad case to the good case. Blue line: the middle case. "
+               "Dashed line: the total money you put in.")
 
-    st.markdown(
-        f'<div class="callout">In plain words: after {horizon} years, most futures put your {usd(amount)} '
-        f'between <b>{usd(final["low"])}</b> and <b>{usd(final["high"])}</b>. There is about a '
-        f'<b>{pct(sim["prob_loss"])}</b> chance it ends below what you invested.</div>',
-        unsafe_allow_html=True,
-    )
-    st.caption("These are simulations, not guarantees. They leave out fees, taxes and inflation, and "
-               "they can be wrong if markets behave differently than in the past.")
+    msg = (f"In plain words: after {horizon} years, most futures put your portfolio between "
+           f"<b>{usd(final['low'])}</b> and <b>{usd(final['high'])}</b> in {dollars}. ")
+    if goal:
+        msg += f"About <b>{pct(sim['prob_goal'])}</b> of futures reach your goal of {usd(goal)}."
+    else:
+        msg += f"There is about a <b>{pct(sim['prob_loss'])}</b> chance it ends below what you put in."
+    st.markdown(f'<div class="callout">{msg}</div>', unsafe_allow_html=True)
+
+    # --- What fees cost (the hidden cost most people miss) ---
+    st.markdown("#### What fees cost you")
+    st.caption("A fee of 1% sounds small, but it is taken every year from your whole balance, and the money "
+               "taken out can no longer grow.")
+    fee_rows = []
+    for f in [0.0005, 0.005, 0.01, 0.02]:  # 0.05%, 0.5%, 1% and 2% a year
+        s_f = simulate_paths(m["daily_returns"], amount, horizon, exp_ret, monthly=monthly,
+                             annual_fee=f, inflation=infl)
+        cost = s_f["fee_cost_real"] if real else s_f["fee_cost"]
+        fee_rows.append({"Yearly fee": f"{f * 100:.2f}%",
+                         "Typical ending value": usd((s_f["bands_real"] if real else s_f["bands"]).iloc[-1]["mid"]),
+                         "Lost to fees": usd(cost)})
+    st.dataframe(pd.DataFrame(fee_rows), hide_index=True, width="stretch")
+    your_cost = sim["fee_cost_real"] if real else sim["fee_cost"]
+    st.markdown(f'<div class="callout">At your fee of <b>{fee * 100:.2f}%</b> a year, fees take about '
+                f'<b>{usd(your_cost)}</b> over {horizon} years ({dollars}), in the middle case. You can look up '
+                'a fund\'s fee, called its "expense ratio", on the fund company\'s website or with '
+                '<a href="https://www.finra.org/investors/tools-and-calculators/finra-fund-analyzer-overview" target="_blank">FINRA\'s Fund Analyzer</a>.'
+                '</div>', unsafe_allow_html=True)
+
+    # --- What to do when markets drop ---
+    st.markdown("#### When markets drop")
+    st.markdown(f"Drops are part of investing. In the past {m['years']:.0f} years, this portfolio fell as much as "
+                f"**{pct(m['max_drawdown'])}** from a high. Selling during a drop turns a temporary paper loss "
+                "into a real one. Having an emergency fund (Step 0) is what lets you wait.")
+    st.caption("These are simulations, not guarantees. They leave out taxes, and they can be wrong if markets "
+               "behave differently than in the past.")
 
 # ==========================================================================
-# STEP 4: Glossary, filled in with the client's own numbers
+# GLOSSARY, filled in with the client's own numbers
 # ==========================================================================
 with step4:
     st.subheader("Plain-English guide to the numbers")
@@ -521,6 +665,12 @@ with step4:
          "How much of your portfolio's ups and downs come from each holding."),
         ("Simulation",
          "Building many possible futures from past ups and downs, to see a range instead of one guess."),
+        ("Inflation", "Prices rising over time, so the same dollars buy less later. "
+                      "'Today's dollars' shows future amounts after inflation."),
+        ("Expense ratio (fund fee)", "The yearly fee a fund charges, as a percent of your money in it. "
+                                     "Taken automatically, so it is easy to miss."),
+        ("Emergency fund", "Cash set aside for surprises, kept somewhere safe and easy to reach. "
+                           "FINRA suggests three to six months of living costs."),
     ]
     for i in range(0, len(terms), 3):  # three cards per row
         cols = st.columns(3)
@@ -530,7 +680,7 @@ with step4:
         st.write("")
 
 # ==========================================================================
-# STEP 5: Ideas to consider, based on the portfolio and the risk style
+# STEP 4: Ideas to consider, based on the portfolio and the risk style
 # ==========================================================================
 with step5:
     st.subheader("Ideas to consider")
@@ -615,10 +765,133 @@ with step5:
             "- FINRA, [Concentrate on Concentration Risk](https://www.finra.org/investors/insights/"
             "concentration-risk)\n"
             "- Vanguard, [LifeStrategy Funds](https://investor.vanguard.com/mutual-funds/lifestrategy) "
-            "(example mixes of 20%, 40%, 60% and 80% stocks)\n\n"
+            "(example mixes of 20%, 40%, 60% and 80% stocks)\n"
+            "- FINRA, [Financial Foundations](https://www.finra.org/investors/personal-finance/start-emergency-fund) "
+            "(emergency fund and high-interest debt, used in Step 0)\n"
+            "- Pew Charitable Trusts, [Even Small Differences in Fees Matter for Retirement Accounts]"
+            "(https://www.pew.org/en/research-and-analysis/articles/2018/10/23/even-small-differences-in-fees-matter-for-retirement-accounts) "
+            "(used in Step 3)\n\n"
             "The exact limits this tool uses, such as 20% in one company, are teaching settings chosen for "
             "this tool. They are listed and explained in risk_engine.py."
         )
     st.caption("Educational use only, not investment advice. The right mix depends on your full situation, "
                "including your business, your debts and when you need the money. Consider talking with a "
                "licensed financial professional before making changes.")
+
+# ==========================================================================
+# STEP 5: A printable summary the client can take home
+# ==========================================================================
+with summary_tab:
+    st.subheader("Your printable summary")
+    st.markdown('<div class="step-intro">Everything from Steps 0 to 4 in one short report. Add a name and notes, '
+                'then download it. Open the file and use your browser\'s Print button to print it or save it '
+                'as a PDF.</div>', unsafe_allow_html=True)
+
+    s1, s2 = st.columns(2)
+    client_name = s1.text_input("Client or business name (optional)")
+    advisor_name = s2.text_input("Prepared by (optional)")
+    notes = st.text_area("Notes and agreed next steps (optional)",
+                         placeholder="Example: Build emergency fund to 3 months by June. Meet again in 6 months.")
+
+    # html.escape makes typed text safe to place inside the page.
+    esc = html.escape
+
+    def rows(items):
+        """Turn a list of (label, value) pairs into table rows."""
+        return "".join(f"<tr><td>{esc(a)}</td><td><b>{esc(b)}</b></td></tr>" for a, b in items)
+
+    def checklist(items):
+        """Turn readiness or idea items into a list with a status word in front."""
+        word = {"consider": "Worth a look", "good": "Looks good", "info": "Good to know"}
+        return "".join(f"<li><span class='tag {i['status']}'>{word[i['status']]}</span> "
+                       f"<b>{esc(i['title'])}.</b> {esc(i['text'])}</li>" for i in items)
+
+    holdings_rows = "".join(
+        f"<tr><td>{esc(t)}</td><td>{esc(types[t])}</td><td>{pct(w)}</td><td>{usd(w * amount)}</td></tr>"
+        for t, w in weights.items())
+    next_steps = [i["title"] for i in ready_items + ideas if i["status"] == "consider"]
+    next_steps.append("Review your mix on a regular schedule, such as once a year")
+    goal_line = (f"<tr><td>Chance of reaching {usd(goal)} (today's dollars)</td>"
+                 f"<td><b>{pct(sim['prob_goal'])}</b></td></tr>") if goal else ""
+
+    report = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>Portfolio Risk Summary{(' - ' + esc(client_name)) if client_name else ''}</title>
+<style>
+ body {{font-family: Arial, Helvetica, sans-serif; color:#191919; max-width:800px; margin:24px auto; padding:0 20px;
+        font-size:11pt; line-height:1.4;}}
+ h1 {{color:#0e3d7e; font-size:20pt; margin:0 0 4px 0;}}
+ h2 {{color:#0e3d7e; font-size:13pt; border-bottom:2px solid #dbe8fb; padding-bottom:3px; margin:18px 0 8px 0;}}
+ .meta {{color:#5b6474; font-size:9.5pt;}}
+ table {{border-collapse:collapse; width:100%;}} td, th {{padding:4px 8px; border-bottom:1px solid #e3e8f0;
+        text-align:left; vertical-align:top;}} th {{background:#f4f6fa;}}
+ ul {{padding-left:18px; margin:4px 0;}} li {{margin-bottom:5px;}}
+ .tag {{font-size:8.5pt; font-weight:bold; padding:1px 6px; border-radius:8px;}}
+ .tag.consider {{background:#fff1e0; color:#8a4b00;}} .tag.good {{background:#e3f5e6; color:#0b6b1d;}}
+ .tag.info {{background:#e6effc; color:#0e3d7e;}}
+ .box {{background:#f4f6fa; border-left:4px solid #1b64be; padding:8px 12px; margin:6px 0;}}
+ .small {{color:#5b6474; font-size:9pt;}}
+ @media print {{ body {{margin:0;}} h2 {{break-after:avoid;}} }}
+</style></head><body>
+<h1>Portfolio Risk Summary</h1>
+<div class="meta">{('For: ' + esc(client_name) + ' &middot; ') if client_name else ''}{('Prepared by: ' + esc(advisor_name) + ' &middot; ') if advisor_name else ''}Date: {pd.Timestamp.today():%B %d, %Y} &middot; Market data through {last_date:%B %d, %Y}</div>
+
+<h2>1. Ready to invest?</h2>
+<div class="box">{esc(ready_verdict)}</div>
+<ul>{checklist(ready_items)}</ul>
+
+<h2>2. Risk style</h2>
+<table>{rows([("Risk style", f"{label} (score {score} of 9)"),
+              ("Usual yearly swing for this style", f"{pct(lo)} to {pct(hi)}"),
+              ("This portfolio's yearly swing", pct(m["ann_vol"]))])}</table>
+
+<h2>3. The portfolio</h2>
+<table><tr><th>Ticker</th><th>What it is</th><th>Share</th><th>Dollars</th></tr>{holdings_rows}</table>
+<p class="small">Total {usd(amount)}. Stocks {pct(mix["Stocks"])}, bonds and cash {pct(mix["Bonds & cash"])},
+other {pct(mix["Other (gold, real estate)"])}.</p>
+
+<h2>4. How this mix behaved over the past {m["years"]:.0f} years</h2>
+<table>{rows([("Average yearly return", pct(m["cagr"])),
+              ("Typical yearly swing (volatility)", pct(m["ann_vol"])),
+              ("Worst drop from a high", pct(m["max_drawdown"])),
+              ("Bad day, about 1 in 20 (Value at Risk)", usd(m["var95_dollars"])),
+              ("Average loss on those worst days (Expected Shortfall)", usd(m["cvar95_dollars"]))])}</table>
+
+<h2>5. What could happen in {horizon} years</h2>
+<p class="small">Plan: {usd(amount)} to start, {usd(monthly)} a month. Assumptions: {exp_ret * 100:.1f}% average
+yearly return, {fee * 100:.2f}% yearly fees, {infl * 100:.1f}% inflation. Amounts in {dollars}.</p>
+<table>{rows([("Bad case (1 in 20 did worse)", usd(final["low"])),
+              ("Middle case", usd(final["mid"])),
+              ("Good case (1 in 20 did better)", usd(final["high"])),
+              ("Total money put in", usd(sim["invested"])),
+              ("Chance of ending below what was put in", pct(sim["prob_loss"])),
+              ("Lost to fees, middle case", usd(your_cost))])}{goal_line}</table>
+
+<h2>6. Ideas to consider</h2>
+<ul>{checklist([i for i in ideas if i["status"] != "info"])}</ul>
+
+<h2>7. To discuss and next steps</h2>
+<ul>{"".join(f"<li>{esc(x)}</li>" for x in next_steps)}</ul>
+{('<div class="box"><b>Notes:</b><br>' + esc(notes).replace(chr(10), '<br>') + '</div>') if notes else ''}
+
+<h2>Where to get licensed help</h2>
+<ul>
+<li>Check a broker's background: FINRA BrokerCheck, brokercheck.finra.org</li>
+<li>Check an investment adviser's background: SEC Investment Adviser Public Disclosure, adviserinfo.sec.gov</li>
+</ul>
+<p class="small">Sources for the guidance in this tool: SEC, Beginners' Guide to Asset Allocation, Diversification,
+and Rebalancing (investor.gov); FINRA, Concentrate on Concentration Risk and Financial Foundations (finra.org);
+Vanguard LifeStrategy Funds (investor.vanguard.com); Pew Charitable Trusts, Even Small Differences in Fees Matter
+for Retirement Accounts (pew.org). Market data from Yahoo Finance.</p>
+<p class="small"><b>Educational use only, not investment advice.</b> Past results do not guarantee future results.
+Simulations leave out taxes and can be wrong if markets behave differently than in the past.</p>
+</body></html>"""
+
+    file_name = "portfolio_summary" + (("_" + "".join(c for c in client_name if c.isalnum())) if client_name else "")
+    st.download_button("Download the summary", data=report, file_name=f"{file_name}.html",
+                       mime="text/html", type="primary")
+    st.caption("Preview:")
+    # Show the page inside the app. Typed text was made safe with html.escape above.
+    if hasattr(st, "iframe"):       # newer Streamlit versions
+        st.iframe(report, height=900)
+    else:                           # older Streamlit versions
+        components.html(report, height=900, scrolling=True)

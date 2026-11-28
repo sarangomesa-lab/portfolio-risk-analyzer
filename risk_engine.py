@@ -121,8 +121,9 @@ def compute_metrics(prices: pd.DataFrame, weights: pd.Series, amount: float) -> 
 # STEP 3: Imagine many possible futures (a "simulation")
 # --------------------------------------------------------------------------
 def simulate_paths(daily_returns: pd.Series, amount: float, years: int,
-                   expected_annual_return: float, n_paths: int = 2000,
-                   seed: int = 42) -> dict:
+                   expected_annual_return: float, monthly: float = 0.0,
+                   annual_fee: float = 0.0, inflation: float = 0.0,
+                   goal: float = None, n_paths: int = 2000, seed: int = 42) -> dict:
     """Build 2,000 possible futures and summarize them.
 
     How it works, step by step:
@@ -131,19 +132,21 @@ def simulate_paths(daily_returns: pd.Series, amount: float, years: int,
     2. Remove the past average return and put in the expected return the user
        chose instead. Why: a few strong years should not be assumed to repeat
        forever. This keeps the real swings but uses a sensible average.
-    3. Build each future by picking past days at random, over and over
-       (this is called "bootstrapping"), and compounding them.
+    3. Build each future month by month: pick 21 past trading days at random
+       (about one month), compound them, take out the fund fees, then add the
+       monthly deposit. Picking past days at random is called "bootstrapping".
     4. Report the bad case (5th percentile), the middle case (median) and the
-       good case (95th percentile).
+       good case (95th percentile), in future dollars and in today's dollars
+       (after inflation).
 
-    Limits: it assumes the future swings look like the past ones. It ignores
-    fees, taxes, inflation and any trend from one day to the next.
+    Limits: it assumes the future swings look like the past ones. It leaves out
+    taxes and any trend from one day to the next.
     """
     # A fixed "seed" makes the random draws the same every time, so results don't jump around.
     rng = np.random.default_rng(seed)
 
-    # Number of trading days in the chosen time horizon (for example 5 years x 252).
-    days = int(round(years * TRADING_DAYS))
+    months = int(years * 12)        # number of monthly steps
+    days_per_month = 21             # 21 trading days x 12 months = 252 days in a year
 
     # Turn the yearly expected return into the matching daily return.
     # Example: 6% a year -> about 0.023% a day, because 1.00023^252 is about 1.06.
@@ -152,27 +155,51 @@ def simulate_paths(daily_returns: pd.Series, amount: float, years: int,
     # Keep the real swings, but center them on the chosen average.
     adjusted = daily_returns.values - daily_returns.values.mean() + target_daily
 
-    # Draw random past days to build 2,000 futures (rows) of 'days' length (columns).
-    sample = rng.choice(adjusted, size=(n_paths, days), replace=True)
+    # Fund fees are charged as a small share of your balance every year.
+    # Example: a 0.5% fee keeps 99.5% of the balance each year. This is the monthly version.
+    fee_keep_month = (1 - annual_fee) ** (1 / 12)
 
-    # Compound each future starting from the client's dollar amount.
-    paths = amount * np.cumprod(1 + sample, axis=1)
+    # Start every future at the client's starting amount. We track two copies:
+    # one with fees and one without, so we can show what the fees cost.
+    with_fee = np.full(n_paths, float(amount))
+    no_fee = np.full(n_paths, float(amount))
+    snaps = [with_fee.copy()]  # the balance at the end of each month, for the chart
 
-    # For every day, find the bad (5%), middle (50%) and good (95%) outcomes.
-    bands = np.percentile(paths, [5, 50, 95], axis=0)
-    table = pd.DataFrame(
-        bands.T,
-        columns=["low", "mid", "high"],
-        index=np.arange(1, days + 1) / TRADING_DAYS,  # x-axis in years
-    )
+    for _ in range(months):
+        # One month of random past days for each of the 2,000 futures.
+        draw = rng.choice(adjusted, size=(n_paths, days_per_month), replace=True)
+        growth = np.prod(1 + draw, axis=1)                        # how much each future grew this month
+        with_fee = with_fee * growth * fee_keep_month + monthly   # grow, pay the fee, add the deposit
+        no_fee = no_fee * growth + monthly                        # same market, no fee
+        snaps.append(with_fee.copy())
 
-    ending = paths[:, -1]  # each future's final value
+    snaps = np.array(snaps)                      # rows = months, columns = futures
+    t_years = np.arange(months + 1) / 12         # x-axis in years
+    deflate = (1 + inflation) ** t_years         # how much prices have risen by each month
+
+    def band_table(values):
+        """Bad (5%), middle (50%) and good (95%) outcome for each month."""
+        b = np.percentile(values, [5, 50, 95], axis=1)
+        return pd.DataFrame(b.T, columns=["low", "mid", "high"], index=t_years)
+
+    invested = amount + monthly * months         # total money the client puts in
+    end = with_fee                               # each future's final value
+    end_real = end / deflate[-1]                 # the same, in today's dollars
+    fee_cost = float(np.median(no_fee - with_fee))  # typical dollars lost to fees
+
     return {
-        "bands": table,
-        # Share of futures that end below what the client started with.
-        "prob_loss": float((ending < amount).mean()),
-        # Share of futures that end down 20% or more.
-        "prob_big_loss": float((ending < 0.8 * amount).mean()),
+        "bands": band_table(snaps),                           # in future dollars
+        "bands_real": band_table(snaps / deflate[:, None]),   # in today's dollars
+        "invested_path": pd.Series(amount + monthly * np.arange(months + 1), index=t_years),
+        "invested": invested,
+        # Share of futures that end below the total money put in.
+        "prob_loss": float((end < invested).mean()),
+        # Share of futures that end 20% or more below the money put in.
+        "prob_big_loss": float((end < 0.8 * invested).mean()),
+        # Share of futures that reach the goal, measured in today's dollars.
+        "prob_goal": float((end_real >= goal).mean()) if goal else None,
+        "fee_cost": fee_cost,
+        "fee_cost_real": fee_cost / deflate[-1],
     }
 
 
@@ -397,3 +424,59 @@ def build_suggestions(weights: pd.Series, types: dict, profile: str,
     # Show the items worth a look first, then the good news, then the general tips.
     order = {"consider": 0, "good": 1, "info": 2}
     return sorted(out, key=lambda s: order[s["status"]])
+
+
+# --------------------------------------------------------------------------
+# STEP 0: Am I ready to invest?
+# --------------------------------------------------------------------------
+# Based on FINRA's "Financial Foundations" guidance: build an emergency fund of
+# three to six months of expenses, and pay down high-interest debt, because the
+# interest you save can beat what most investments earn.
+# The business cash setting (3 months) is a teaching setting chosen for this tool.
+def readiness_check(emergency_months: float, business_months: float,
+                    high_interest_debt: bool, need_soon: bool) -> list:
+    """Return a list of readiness items, each with a status, a title and plain text."""
+    out = []
+
+    # 1. Personal emergency fund
+    if emergency_months >= 3:
+        out.append({"status": "good", "title": "Personal emergency fund",
+                    "text": f"You have about {emergency_months:g} months of living costs saved. FINRA suggests "
+                            "three to six months, so you have a cushion if something unexpected happens."})
+    else:
+        out.append({"status": "consider", "title": "Build your emergency fund first",
+                    "text": f"You have about {emergency_months:g} months saved. FINRA suggests three to six months "
+                            "of living costs in a safe, easy-to-reach account. Without it, a surprise bill could "
+                            "force you to sell investments at a bad time or borrow."})
+
+    # 2. Cash for the business
+    if business_months >= 3:
+        out.append({"status": "good", "title": "Cash for your business",
+                    "text": f"Your business could cover about {business_months:g} months of bills with cash on "
+                            "hand. That protects your investments from being used to cover the business."})
+    else:
+        out.append({"status": "consider", "title": "Keep more cash in the business",
+                    "text": f"Your business could cover about {business_months:g} months of bills. For many owners, "
+                            "a slow season or a late-paying customer is the first emergency. This tool uses 3 months "
+                            "as a starting point to discuss with your advisor."})
+
+    # 3. High-interest debt
+    if high_interest_debt:
+        out.append({"status": "consider", "title": "Pay down high-interest debt",
+                    "text": "Paying off a credit card that charges 20% a year saves you that 20%, like a "
+                            "guaranteed return. FINRA notes that the money saved this way can be more than most "
+                            "investments earn."})
+    else:
+        out.append({"status": "good", "title": "No high-interest debt",
+                    "text": "Good. You are not paying high interest that would eat into what your investments earn."})
+
+    # 4. Will the money be needed soon?
+    if need_soon:
+        out.append({"status": "consider", "title": "Money needed within 2 years",
+                    "text": "Money you need soon is usually kept out of stocks, because a bad year could leave you "
+                            "short right when you need it. A savings account, CD or short-term bond fund is steadier."})
+    else:
+        out.append({"status": "good", "title": "This money can stay invested",
+                    "text": "You don't expect to need it for at least 2 years, so you have time to ride out drops."})
+
+    return out
