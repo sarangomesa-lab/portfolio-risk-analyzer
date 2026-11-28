@@ -209,3 +209,191 @@ def risk_profile(answers: dict) -> tuple:
     if score <= 6:
         return "Moderate", score, (0.10, 0.18)      # about 10% to 18% a year
     return "Aggressive", score, (0.18, 0.30)        # about 18% to 30% a year
+
+
+# --------------------------------------------------------------------------
+# STEP 5: Suggestions - simple checks that point out what is worth a look
+# --------------------------------------------------------------------------
+# These are teaching checks, not investment advice. They are based on ideas from:
+# - the SEC's "Beginners' Guide to Asset Allocation, Diversification, and Rebalancing"
+# - FINRA's "Concentrate on Concentration Risk"
+# - the stock/bond mixes Vanguard publishes for its LifeStrategy funds
+#   (20%, 40%, 60% and 80% stocks).
+
+# What kind of investment each common ticker is. A ticker not on this list is
+# looked up online; if that fails, we treat it as an individual stock.
+KNOWN_TYPES = {
+    # Broad US stock funds (each holds hundreds or thousands of companies)
+    **{t: "US stock fund" for t in ["VOO", "SPY", "IVV", "VTI", "ITOT", "SCHB", "SCHX", "RSP", "SPLG", "VV", "IWM", "IJH", "VB", "VO"]},
+    # Stock funds that invest outside the US
+    **{t: "International stock fund" for t in ["VXUS", "VEA", "VWO", "IEFA", "IEMG", "EFA", "EEM", "IXUS", "SCHF", "SPDW"]},
+    # Stock funds focused on one area, such as technology (less spread out)
+    **{t: "Focused stock fund" for t in ["QQQ", "QQQM", "XLK", "VGT", "XLF", "XLE", "XLV", "SMH", "SOXX", "ARKK", "VNQI"]},
+    # Bond and cash-like funds (usually move less than stocks)
+    **{t: "Bond or cash fund" for t in ["BND", "AGG", "BNDX", "TLT", "IEF", "SHY", "VGIT", "VGSH", "SCHZ", "BSV", "BIV",
+                                         "LQD", "MUB", "TIP", "VTIP", "SGOV", "BIL", "SHV", "VCIT", "VCSH"]},
+    # Gold and other commodities
+    **{t: "Gold or commodity" for t in ["GLD", "IAU", "GLDM", "SLV", "DBC", "PDBC"]},
+    # Real estate funds
+    **{t: "Real estate fund" for t in ["VNQ", "SCHH", "IYR", "XLRE"]},
+}
+
+# Which types count as "stocks" when we add up the stock share of a portfolio.
+STOCK_TYPES = {"US stock fund", "International stock fund", "Focused stock fund", "Individual stock", "Other stock fund"}
+BOND_TYPES = {"Bond or cash fund"}
+
+# Teaching ranges for the share of money in stocks, built around Vanguard's
+# example mixes: about 20-40% stocks (conservative), about 60% (moderate),
+# about 80% (growth). Not a rule, just a starting point for a conversation.
+STOCK_RANGE = {
+    "Conservative": (0.20, 0.45),
+    "Moderate": (0.45, 0.75),
+    "Aggressive": (0.70, 1.00),
+}
+
+# Example mixes made of three broad, low-cost funds, one for each risk style.
+# VTI = all US stocks, VXUS = stocks outside the US, BND = US bonds.
+# They follow the 40/60, 60/40 and 80/20 stock/bond splits above.
+EXAMPLE_MIXES = {
+    "Conservative": {"VTI": 28.0, "VXUS": 12.0, "BND": 60.0},
+    "Moderate": {"VTI": 42.0, "VXUS": 18.0, "BND": 40.0},
+    "Aggressive": {"VTI": 56.0, "VXUS": 24.0, "BND": 20.0},
+}
+
+
+def classify(ticker: str, quote_type: str = None) -> str:
+    """Say what kind of investment a ticker is, in plain words."""
+    if ticker in KNOWN_TYPES:
+        return KNOWN_TYPES[ticker]
+    if quote_type in ("ETF", "MUTUALFUND"):
+        return "Other stock fund"  # a fund we don't recognize; we assume it holds stocks
+    return "Individual stock"
+
+
+def mix_by_type(weights: pd.Series, types: dict) -> dict:
+    """Add up the share of money in stocks, in bonds/cash, and in everything else."""
+    stocks = sum(w for t, w in weights.items() if types[t] in STOCK_TYPES)
+    bonds = sum(w for t, w in weights.items() if types[t] in BOND_TYPES)
+    return {"Stocks": stocks, "Bonds & cash": bonds, "Other (gold, real estate)": 1 - stocks - bonds}
+
+
+def build_suggestions(weights: pd.Series, types: dict, profile: str,
+                      vol_range: tuple, metrics: dict) -> list:
+    """Run simple checks and return a list of suggestions.
+
+    Each suggestion has:
+    - status: "consider" (worth a closer look), "good" (looks fine) or "info" (good to know)
+    - title:  one short line
+    - text:   a plain-English explanation
+    """
+    out = []
+    mix = mix_by_type(weights, types)
+    stock_share = mix["Stocks"]
+    bond_share = mix["Bonds & cash"]
+    lo, hi = STOCK_RANGE[profile]
+
+    # Check 1: is the stock share in line with the client's risk style?
+    if stock_share > hi + 1e-9:
+        out.append({"status": "consider", "title": "More stocks than usual for your risk style",
+                    "text": f"About {stock_share:.0%} of your money is in stocks. Example mixes for a "
+                            f"{profile.lower()} investor hold about {lo:.0%} to {hi:.0%}. Stocks grow more over "
+                            "time but fall harder in bad years. Bonds usually move less and can soften the drops."})
+    elif stock_share < lo - 1e-9:
+        out.append({"status": "consider", "title": "Fewer stocks than usual for your risk style",
+                    "text": f"About {stock_share:.0%} of your money is in stocks. Example mixes for a "
+                            f"{profile.lower()} investor hold about {lo:.0%} to {hi:.0%}. That is calmer, but your "
+                            "money may grow more slowly than you need."})
+    else:
+        out.append({"status": "good", "title": "Your stock share fits your risk style",
+                    "text": f"About {stock_share:.0%} of your money is in stocks, inside the example range of "
+                            f"{lo:.0%} to {hi:.0%} for a {profile.lower()} investor."})
+
+    # Check 2: is too much money in a single company?
+    big = sorted([(t, w) for t, w in weights.items() if types[t] == "Individual stock" and w >= 0.20],
+                 key=lambda x: -x[1])
+    if big:
+        names = ", ".join(f"{t} ({w:.0%})" for t, w in big)
+        t, w = big[0]  # use the largest one as the worked example
+        out.append({"status": "consider",
+                    "title": "A lot of your money is in " + ("one company" if len(big) == 1 else "a few companies"),
+                    "text": f"Holdings of 20% or more: {names}. Example: if {t} fell 50%, your whole portfolio "
+                            f"would drop about {w * 0.5:.1%} from that alone. FINRA calls this concentration risk."})
+    elif any(types[t] == "Individual stock" for t in weights.index):
+        out.append({"status": "good", "title": "No single company dominates",
+                    "text": "Each individual company is less than 20% of your money, so one bad surprise "
+                            "can't sink the whole portfolio."})
+
+    # Check 3: only a few individual stocks and no funds?
+    n_single = sum(types[t] == "Individual stock" for t in weights.index)
+    if n_single == len(weights) and n_single < 10:
+        out.append({"status": "consider", "title": "Only a few companies, and no funds",
+                    "text": f"You own {n_single} individual compan{'y' if n_single == 1 else 'ies'}. A single broad "
+                            "fund such as VOO holds about 500 large US companies, and VTI holds thousands, so one "
+                            "company's bad news matters much less."})
+
+    # Check 4: any bonds or cash?
+    if bond_share == 0 and profile != "Aggressive":
+        out.append({"status": "consider", "title": "No bonds or cash",
+                    "text": "Your portfolio has no bonds or cash. According to the SEC's beginner guide, holding "
+                            "different kinds of investments that rise and fall at different times can help "
+                            "protect against big losses. A bond fund such as BND is one common way to add them."})
+    elif bond_share == 0:
+        out.append({"status": "info", "title": "No bonds or cash",
+                    "text": "That is common for an aggressive investor with a long time horizon. Keep enough cash "
+                            "outside this portfolio for emergencies and for your business."})
+
+    # Check 5: are all the stocks in the US?
+    if stock_share > 0 and not any(types[t] == "International stock fund" for t in weights.index):
+        out.append({"status": "info", "title": "All your stocks are US stocks",
+                    "text": "FINRA suggests spreading money within each kind of investment too, not just across "
+                            "kinds. A fund of companies outside the US, such as VXUS, is one way to do that."})
+
+    # Check 6: the same companies owned twice?
+    singles = [t for t in weights.index if types[t] == "Individual stock"]
+    broad = [t for t in weights.index if types[t] in ("US stock fund", "Focused stock fund")]
+    if singles and broad:
+        out.append({"status": "info", "title": "You may own some companies twice",
+                    "text": f"If {', '.join(singles)} {'is a' if len(singles) == 1 else 'are'} large US "
+                            f"compan{'y' if len(singles) == 1 else 'ies'}, your fund ({', '.join(broad)}) likely "
+                            f"already holds {'it' if len(singles) == 1 else 'them'}. FINRA notes that this kind of overlap makes your real exposure "
+                            "bigger than it looks."})
+
+    # Check 7: do the holdings move together?
+    if len(weights) > 1:
+        corr = metrics["correlation"].values
+        n = len(corr)
+        avg = (corr.sum() - n) / (n * n - n)  # average of every pair, leaving out each holding with itself
+        if avg > 0.7:
+            out.append({"status": "consider", "title": "Your holdings tend to move together",
+                        "text": f"On average they move together {avg:.2f} on a scale of -1 to 1. When one falls, "
+                                "the others usually fall too, so they don't cushion each other much."})
+        elif avg < 0.4:
+            out.append({"status": "good", "title": "Your holdings often move differently",
+                        "text": f"Their average correlation is {avg:.2f} on a scale of -1 to 1. When one has a bad "
+                                "day, others often don't, which smooths out your results."})
+
+    # Check 8: does one holding cause most of the risk?
+    rc = metrics["risk_contribution"]
+    top = rc.idxmax()
+    if len(weights) > 1 and rc[top] > 0.5 and rc[top] > 1.5 * weights[top]:
+        out.append({"status": "consider", "title": f"{top} causes most of your ups and downs",
+                    "text": f"{top} is {weights[top]:.0%} of your money but about {rc[top]:.0%} of your risk. "
+                            "Its price jumps around more than your other holdings."})
+
+    # Check 9: does the yearly swing fit the risk style?
+    vlo, vhi = vol_range
+    vol = metrics["ann_vol"]
+    if vol > vhi:
+        out.append({"status": "consider", "title": "Bigger swings than your risk style suggests",
+                    "text": f"Your portfolio's typical yearly swing is {vol:.0%}, above the {vlo:.0%} to {vhi:.0%} "
+                            "teaching range for your style."})
+
+    # Check 10: a reminder about rebalancing, always shown.
+    out.append({"status": "info", "title": "Check your mix on a regular schedule",
+                "text": "Over time some investments grow faster than others, and your mix drifts. The SEC calls "
+                        "putting it back in line \"rebalancing.\" Checking on a set schedule, such as once a "
+                        "year, keeps your mix close to your plan."})
+
+    # Show the items worth a look first, then the good news, then the general tips.
+    order = {"consider": 0, "good": 1, "info": 2}
+    return sorted(out, key=lambda s: order[s["status"]])

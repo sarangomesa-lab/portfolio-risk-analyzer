@@ -20,8 +20,14 @@ import yfinance as yf   # downloads stock prices from Yahoo Finance
 
 # Bring in the calculator functions from our other file.
 from risk_engine import (
+    EXAMPLE_MIXES,
+    KNOWN_TYPES,
     QUESTIONS,
+    STOCK_RANGE,
+    build_suggestions,
+    classify,
     compute_metrics,
+    mix_by_type,
     normalize_weights,
     risk_profile,
     simulate_paths,
@@ -52,6 +58,11 @@ st.markdown(
       .card .value {color: #191919; font-size: 1.75rem; font-weight: 700; line-height: 1.2;}
       .card .means {color: #3d4552; font-size: 0.88rem; margin-top: 8px; line-height: 1.4;}
       .card .term {color: #0e3d7e; font-size: 1.05rem; font-weight: 700;}
+      .chip {display: inline-block; font-size: 0.75rem; font-weight: 700; padding: 2px 10px;
+             border-radius: 999px; margin-bottom: 8px;}
+      .chip.consider {background: #fff1e0; color: #8a4b00;}
+      .chip.good {background: #e3f5e6; color: #0b6b1d;}
+      .chip.info {background: #e6effc; color: #0e3d7e;}
       .callout {background: #f4f6fa; border-left: 4px solid #1b64be; border-radius: 8px;
                 padding: 14px 16px; margin: 10px 0 18px 0; color: #191919;}
       .step-intro {color: #3d4552; font-size: 1.0rem; margin-bottom: 14px;}
@@ -83,6 +94,16 @@ def show_cards(items: list) -> None:
     cols = st.columns(len(items))
     for col, (label, value, means) in zip(cols, items):
         col.markdown(card(label, value, means), unsafe_allow_html=True)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def quote_type(ticker: str):
+    """Ask Yahoo whether an unfamiliar ticker is a fund ("ETF") or a company ("EQUITY").
+    Saved for a day. If Yahoo doesn't answer, return None and we treat it as a company."""
+    try:
+        return yf.Ticker(ticker).get_info().get("quoteType")
+    except Exception:
+        return None
 
 
 @st.cache_data(ttl=3600, show_spinner="Getting today's market prices...")
@@ -241,11 +262,12 @@ st.caption(f"Live market data through {last_date:%B %d, %Y}, from Yahoo Finance.
            f"Updates about once an hour. Based on {m['years']:.1f} years of daily prices.")
 
 # The four steps, shown as tabs.
-step1, step2, step3, step4 = st.tabs([
+step1, step2, step3, step4, step5 = st.tabs([
     "Step 1 · Your risk style",
     "Step 2 · Your portfolio",
     "Step 3 · What could happen",
     "Step 4 · Learn the terms",
+    "Step 5 · Ideas to consider",
 ])
 
 # ==========================================================================
@@ -506,3 +528,97 @@ with step4:
             col.markdown(f'<div class="card"><div class="term">{term}</div>'
                          f'<div class="means">{meaning}</div></div>', unsafe_allow_html=True)
         st.write("")
+
+# ==========================================================================
+# STEP 5: Ideas to consider, based on the portfolio and the risk style
+# ==========================================================================
+with step5:
+    st.subheader("Ideas to consider")
+    st.markdown('<div class="step-intro">We ran a few simple checks on your portfolio, using your risk style '
+                f'from Step 1 (<b>{label}</b>). These are learning points to talk over with an advisor, not '
+                'instructions to buy or sell.</div>', unsafe_allow_html=True)
+
+    # What kind of investment is each holding? Known tickers come from a list in risk_engine.py;
+    # unfamiliar ones are looked up on Yahoo.
+    types = {t: classify(t, None if t in KNOWN_TYPES else quote_type(t)) for t in weights.index}
+    ideas = build_suggestions(weights, types, label, (lo, hi), m)
+
+    n_consider = sum(i["status"] == "consider" for i in ideas)
+    if n_consider:
+        st.markdown(f'<div class="callout">We found <b>{n_consider}</b> thing{"s" if n_consider > 1 else ""} '
+                    'worth a closer look. They are listed first.</div>', unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="callout">Nothing major stood out. Read the tips below to keep it that way.'
+                    '</div>', unsafe_allow_html=True)
+
+    # Each idea is a card with a colored label (the label text says the same thing as the color).
+    chip_text = {"consider": "Worth a look", "good": "Looks good", "info": "Good to know"}
+    for i in range(0, len(ideas), 2):  # two cards per row
+        cols = st.columns(2)
+        for col, idea in zip(cols, ideas[i:i + 2]):
+            col.markdown(
+                f'<div class="card"><span class="chip {idea["status"]}">{chip_text[idea["status"]]}</span>'
+                f'<div class="term">{idea["title"]}</div><div class="means">{idea["text"]}</div></div>',
+                unsafe_allow_html=True)
+        st.write("")
+
+    # --- Your mix by type of investment ---
+    st.markdown("#### What your money is in")
+    mix = mix_by_type(weights, types)
+    show_cards([
+        ("Stocks", pct(mix["Stocks"]), "Grow the most over time, but swing the most."),
+        ("Bonds & cash", pct(mix["Bonds & cash"]), "Usually steadier. Pay interest."),
+        ("Other (gold, real estate)", pct(mix["Other (gold, real estate)"]),
+         "Can move differently from stocks and bonds."),
+    ])
+    st.write("")
+    type_table = pd.DataFrame({"Ticker": list(weights.index),
+                               "What it is": [types[t] for t in weights.index],
+                               "Share of portfolio": weights.values * 100})
+    st.dataframe(type_table, hide_index=True, width="stretch", column_config={
+        "Share of portfolio": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100)})
+    st.caption("A ticker the tool doesn't recognize is counted as an individual company (or as a stock fund "
+               "if Yahoo lists it as a fund).")
+
+    # --- An example mix for this risk style, compared with the client's portfolio ---
+    st.markdown(f"#### An example mix for a {label.lower()} investor")
+    ex = EXAMPLE_MIXES[label]
+    slo, shi = STOCK_RANGE[label]
+    st.markdown(
+        f"Many example portfolios for a {label.lower()} investor hold about **{slo:.0%} to {shi:.0%} in stocks** "
+        "and the rest in bonds. Here is a simple version built from three broad, low-cost funds: "
+        f"**VTI** (all US stocks) {ex['VTI']:.0f}%, **VXUS** (stocks outside the US) {ex['VXUS']:.0f}%, "
+        f"and **BND** (US bonds) {ex['BND']:.0f}%. It is an example for learning, not a recommendation."
+    )
+    try:
+        ex_prices = load_prices(tuple(ex.keys()), lookback)
+        ex_m = compute_metrics(ex_prices, normalize_weights(ex), amount)
+        compare = pd.DataFrame({
+            "Measure": ["Average yearly return", "Typical yearly swing", "Worst drop from a high",
+                        "Bad day (1 in 20)"],
+            "Your portfolio": [pct(m["cagr"]), pct(m["ann_vol"]), pct(m["max_drawdown"]), usd(m["var95_dollars"])],
+            f"Example {label.lower()} mix": [pct(ex_m["cagr"]), pct(ex_m["ann_vol"]), pct(ex_m["max_drawdown"]),
+                                             usd(ex_m["var95_dollars"])],
+        })
+        st.dataframe(compare, hide_index=True, width="stretch")
+        st.caption(f"Both use the same {m['years']:.0f} years of real prices and the same {usd(amount)}. "
+                   "To explore the example yourself, switch to 'Plan a portfolio' and type it in.")
+    except Exception:
+        st.caption("The comparison with the example mix is not available right now.")
+
+    # --- Where these ideas come from ---
+    with st.expander("Where do these ideas come from?"):
+        st.markdown(
+            "- U.S. Securities and Exchange Commission, [Beginners' Guide to Asset Allocation, Diversification, "
+            "and Rebalancing](https://www.investor.gov/introduction-investing/investing-basics/glossary/"
+            "beginners-guide-asset-allocation-diversification-and-rebalancing)\n"
+            "- FINRA, [Concentrate on Concentration Risk](https://www.finra.org/investors/insights/"
+            "concentration-risk)\n"
+            "- Vanguard, [LifeStrategy Funds](https://investor.vanguard.com/mutual-funds/lifestrategy) "
+            "(example mixes of 20%, 40%, 60% and 80% stocks)\n\n"
+            "The exact limits this tool uses, such as 20% in one company, are teaching settings chosen for "
+            "this tool. They are listed and explained in risk_engine.py."
+        )
+    st.caption("Educational use only, not investment advice. The right mix depends on your full situation, "
+               "including your business, your debts and when you need the money. Consider talking with a "
+               "licensed financial professional before making changes.")
